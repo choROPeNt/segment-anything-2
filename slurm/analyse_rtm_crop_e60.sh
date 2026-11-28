@@ -20,19 +20,19 @@
 #SBATCH --output=out/SAM2-analyse-RTM-%j.out
 #SBATCH --mail-user=christian.duereth@tu-dresden.de     # email address
 #SBATCH --mail-type=BEGIN,END,FAIL,REQUEUE,TIME_LIMIT,TIME_LIMIT_90
-#SBATCH -A p_biiax
+#SBATCH -A p_haftfaeden
 ##################################################################
 ##################################################################
 
 
 # load the modules
-ml release/24.10 GCC/13.3.0 Python/3.12.3 CUDA/12.8.0
+ml release/25.06 GCC/13.3.0 Python/3.12.3 OpenMPI/5.0.3 CUDA/13.0.0
 
 nvidia-smi
 
 
 # Activate virtual enviroment
-source .venv_c/bin/activate
+source .venv/bin/activate
 
 
 CHECKPOINT="sam2_logs/configs/sam2.1_training/sam2.1_hiera_t_fibre_ds_512_pad256_train-val_diag_e60.yaml/checkpoints/checkpoint_060.pt"
@@ -55,8 +55,8 @@ ARGS=(
     --checkpoint="$CHECKPOINT"
     --config="$CONFIG"
     --save_fig
-    --patch_size=1024
-    --overlap=128
+    --patch_size=512
+    --overlap=256
     --min_mask_region_area=600
     --max_area=30000
     --min_circularity=0.7

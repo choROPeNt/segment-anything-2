@@ -3,13 +3,17 @@ SAM 2 on the composites fibre-detection benchmark (Yuksel et al. 2026, Compos. P
 dataset doi:10.5281/zenodo.17186135, data/Benchmark_fiber-dataset).
 
 detect   : fibre centres / radii with a SAM 2 checkpoint, on the expert subframe (with context) or
-           the full micrograph -> <data>/sam2_results/<image>_<roi>_<tag>.csv
+           the full micrograph -> results/benchmark_fiber_dataset/<image>_<roi>_<tag>.csv
+           with --save_masks also every fibre mask (row mask_id of the csv):
+             <image>_<roi>_<tag>_masks.json  COCO RLE of each mask, cropped to its "bbox" [x, y, w, h]
+             <image>_<roi>_<tag>_labels.tif  uint32 label image, 0 = background, mask_id + 1 = fibre
+                                             (overlaps: the higher-scoring fibre is on top)
 evaluate : expert-reference matching (paper sec. 2.3.1 / Table 3) on the subframe and, if full-image
            detections exist, the macroscale / microscale metrics next to the 11 participants
-           -> <data>/sam2_results/eval_<tag>/
+           -> results/benchmark_fiber_dataset/eval_<tag>/
 
     python scripts/benchmark_fiber_dataset.py detect --image all --roi subframe
-    python scripts/benchmark_fiber_dataset.py detect --image all --roi full
+    python scripts/benchmark_fiber_dataset.py detect --image all --roi full --save_masks
     python scripts/benchmark_fiber_dataset.py evaluate
 
 Patches are enlarged so the fibres have the size of the fine-tune training data (50x ILK images,
@@ -31,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from sam2.addons import fiber_benchmark as fb  # noqa: E402
 
 DATA = "data/Benchmark_fiber-dataset"
+RESULTS = "results/benchmark_fiber_dataset"
 IMAGES = {"50X": 1 / 3.615, "20X_Plan": 1 / 1.446, "20X_ELWD": 1 / 1.446}      # um / px
 TRAIN_PX_UM = 0.116887                                                       # fine-tune data (50x ILK)
 TRAIN_PATCH = 512
@@ -55,9 +60,8 @@ def locate_subframe(image, name):
 
 
 def out_dir():
-    d = f"{DATA}/sam2_results"
-    os.makedirs(d, exist_ok=True)
-    return d
+    os.makedirs(RESULTS, exist_ok=True)
+    return RESULTS
 
 
 def tag_of(args):
@@ -110,12 +114,16 @@ def cmd_detect(args):
               f"roi {roi}, device {device}, checkpoint {args.checkpoint}")
         t0 = time.time()
         df = fb.detect_fibres(image, generate, scale=scale, patch=patch, overlap=overlap, roi=roi,
-                              progress=lambda g: tqdm(g, desc=name, unit="patch"))
+                              progress=lambda g: tqdm(g, desc=name, unit="patch"), keep_masks=args.save_masks)
         n0 = len(df)
         df = fb.suppress_duplicates(df)
         print(f"{name}: {len(df)} fibres ({n0 - len(df)} duplicates removed) in {time.time() - t0:.0f} s")
         df.attrs = {}
+        df.insert(0, "mask_id", np.arange(len(df)))
         path = f"{out_dir()}/{name}_{args.roi}_{tag}.csv"
+        if args.save_masks:
+            save_masks(df, (H, W), name, path[:-len(".csv")])
+            df = df.drop(columns=["mask_x0", "mask_y0", "mask"])
         df.to_csv(path, index=False)
         meta = {"checkpoint": os.path.abspath(args.checkpoint), "config": args.config, "scale": scale,
                 "patch": patch, "overlap": overlap, "roi_yxyx": roi, "points_per_side": args.points_per_side,
@@ -125,6 +133,29 @@ def cmd_detect(args):
         with open(path.replace(".csv", ".json"), "w") as f:
             json.dump(meta, f, indent=2)
         print(f"saved {path}")
+
+
+def save_masks(df, shape_hw, name, stem):
+    """Every fibre mask as cropped COCO RLE (json) and as a uint32 label image (tif)."""
+    from pycocotools import mask as mask_utils
+
+    anns = []
+    labels = np.zeros(shape_hw, np.uint32)
+    for i in np.argsort(df["score"].to_numpy(), kind="stable"):      # higher score painted last
+        r = df.iloc[i]
+        crop, x0, y0 = r["mask"], int(r["mask_x0"]), int(r["mask_y0"])
+        h, w = crop.shape
+        labels[y0:y0 + h, x0:x0 + w][crop] = int(r["mask_id"]) + 1
+        rle = mask_utils.encode(np.asfortranarray(crop.astype(np.uint8)))
+        anns.append({"id": int(r["mask_id"]), "bbox": [x0, y0, w, h], "area": int(crop.sum()),
+                     "score": float(r["score"]),
+                     "segmentation": {"size": [h, w], "counts": rle["counts"].decode("ascii")}})
+    anns.sort(key=lambda a: a["id"])
+    with open(f"{stem}_masks.json", "w") as f:
+        json.dump({"image": name, "height": int(shape_hw[0]), "width": int(shape_hw[1]),
+                   "note": "segmentation is the RLE of the crop at bbox [x, y, w, h]", "annotations": anns}, f)
+    tifffile.imwrite(f"{stem}_labels.tif", labels, compression="zlib")
+    print(f"saved {len(anns)} masks to {stem}_masks.json / _labels.tif")
 
 
 # ----------------------------------------------------------------------------------------------
@@ -335,6 +366,8 @@ if __name__ == "__main__":
     d.add_argument("--stability_score_thresh", type=float, default=0.8)
     d.add_argument("--box_nms_thresh", type=float, default=0.2)
     d.add_argument("--min_mask_region_area", type=int, default=150)
+    d.add_argument("--save_masks", action="store_true",
+                   help="also save every fibre mask (_masks.json RLE + _labels.tif label image)")
 
     e = sub.add_parser("evaluate")
     common(e)

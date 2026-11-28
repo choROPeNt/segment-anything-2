@@ -94,6 +94,7 @@ def detect_fibres(
     overlap: int,
     roi: Optional[Tuple[int, int, int, int]] = None,
     progress: Optional[Callable[[Iterable], Iterable]] = None,
+    keep_masks: bool = False,
 ) -> pd.DataFrame:
     """
     Run *generate* (e.g. ``SAM2AutomaticMaskGenerator.generate``) on overlapping *patch* x *patch*
@@ -105,6 +106,9 @@ def detect_fibres(
     one patch.  Masks touching an interior patch border are dropped (the fibre is complete in the
     neighbouring patch); masks touching the image / ROI border are kept.  The result still holds
     every fibre once per patch that saw it whole: pass it through :func:`suppress_duplicates`.
+
+    With *keep_masks* the rows also hold ``mask`` (bool crop at original resolution) and its
+    top-left corner ``mask_x0, mask_y0`` in image pixels.
     """
     H, W = image.shape[:2]
     ry0, rx0, ry1, rx1 = roi if roi is not None else (0, 0, H, W)
@@ -129,13 +133,31 @@ def detect_fibres(
             # context on the tightest side: distance of the centre to the nearest interior border
             edge = min([v for v, i in zip((Y - y0, y1 - Y, X - x0, x1 - X), interior) if i] or [np.inf])
             s = np.sqrt(sx * sy)
-            rows.append({"x": X, "y": Y, "a": g["a"] / s, "b": g["b"] / s, "angle": g["angle"],
-                         "r_eq": g["r_eq"] / s, "r_ell": g["r_ell"] / s, "area": g["area"] / (sx * sy),
-                         "score": float(d.get("predicted_iou", np.nan)),
-                         "stability": float(d.get("stability_score", np.nan) or np.nan),
-                         "edge_dist": float(min(edge, 1e6)), "patch": k})
+            row = {"x": X, "y": Y, "a": g["a"] / s, "b": g["b"] / s, "angle": g["angle"],
+                   "r_eq": g["r_eq"] / s, "r_ell": g["r_ell"] / s, "area": g["area"] / (sx * sy),
+                   "score": float(d.get("predicted_iou", np.nan)),
+                   "stability": float(d.get("stability_score", np.nan) or np.nan),
+                   "edge_dist": float(min(edge, 1e6)), "patch": k}
+            if keep_masks:
+                mx0, my0, crop = _mask_to_original(seg, sx, sy, h, w)
+                row.update(mask_x0=x0 + mx0, mask_y0=y0 + my0, mask=crop)
+            rows.append(row)
     cols = ["x", "y", "a", "b", "angle", "r_eq", "r_ell", "area", "score", "stability", "edge_dist", "patch"]
+    if keep_masks:
+        cols += ["mask_x0", "mask_y0", "mask"]
     return pd.DataFrame(rows, columns=cols)
+
+
+def _mask_to_original(seg: np.ndarray, sx: float, sy: float, h: int, w: int) -> Tuple[int, int, np.ndarray]:
+    """Bounding-box crop of an upscaled tile mask, resampled to the tile's original pixels."""
+    ys, xs = np.nonzero(seg)
+    oy0, ox0 = int(np.floor(ys.min() / sy)), int(np.floor(xs.min() / sx))
+    oy1, ox1 = min(int(np.ceil((ys.max() + 1) / sy)), h), min(int(np.ceil((xs.max() + 1) / sx)), w)
+    uy0, ux0 = int(round(oy0 * sy)), int(round(ox0 * sx))
+    uy1, ux1 = min(int(round(oy1 * sy)), seg.shape[0]), min(int(round(ox1 * sx)), seg.shape[1])
+    crop = seg[uy0:uy1, ux0:ux1].astype(np.float32)
+    crop = cv2.resize(crop, (ox1 - ox0, oy1 - oy0), interpolation=cv2.INTER_AREA) >= 0.5
+    return ox0, oy0, crop
 
 
 def suppress_duplicates(df: pd.DataFrame, r_col: str = "r_ell", frac: float = 0.5,
