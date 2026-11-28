@@ -1,5 +1,5 @@
 from .vizualization import show_anns, overlay_from_instances
-from .patcher import Sam2Patcher, generate_upscaled, downscale_detection
+from .patcher import Sam2Patcher, generate_upscaled, downscale_detection, drop_border_detections
 from .h5tools import write_h5, read_h5, delete_h5_if_exists, specimen_to_h5, read_instance_centroids, add_previews
 from .descriptors import (
     s2_descriptor,
@@ -129,6 +129,7 @@ __all__ = [
     "Sam2Patcher",
     "generate_upscaled",
     "downscale_detection",
+    "drop_border_detections",
     # visualisation
     "show_anns",
     "overlay_from_instances",

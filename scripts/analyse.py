@@ -29,6 +29,7 @@ from sam2.build_sam import build_sam2
 from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
 from sam2.addons import (Sam2Patcher,
                          generate_upscaled,
+                         drop_border_detections,
                          add_previews,
                          show_anns, 
                          write_h5, 
@@ -597,6 +598,7 @@ def main(args,
         if args.upscale_to:
             print(f"Patches are upscaled to {args.upscale_to} px for SAM 2 and the masks scaled back")
 
+        n_border_dropped = 0
         for patch_idx, p in enumerate(tqdm(patches, total=len(patches), desc="Mask generation", unit="patch")):
 
             if device.type == "cuda":
@@ -614,6 +616,13 @@ def main(args,
                 if (args.min_area is None or d["area"] >= args.min_area)
                 and (args.max_area is None or d["area"] < args.max_area)
             ]
+            if args.drop_patch_border:
+                n_before = len(filtered)
+                filtered = drop_border_detections(
+                    filtered, offsets[patch_idx], p.shape[:2], image.shape[:2],
+                    margin=args.drop_patch_border,
+                )
+                n_border_dropped += n_before - len(filtered)
             all_detections.append(filtered)
 
             del detections
@@ -625,6 +634,9 @@ def main(args,
                 torch.mps.empty_cache()
 
     
+        if args.drop_patch_border:
+            print(f"Patch-border filter (margin {args.drop_patch_border} px): dropped {n_border_dropped} "
+                  f"cut-off detections")
         print(cast(Tuple[int, int], padded_shape[:2]))
 
         label_map, instances = patcher.stitch_sam2_instances(
@@ -685,6 +697,7 @@ def main(args,
             hf.attrs["min_circularity"] = args.min_circularity
             hf.attrs["min_axis_ratio"] = args.min_axis_ratio
             hf.attrs["merge_iou"] = args.merge_iou
+            hf.attrs["drop_patch_border"] = args.drop_patch_border
             hf.attrs["min_bright_fraction"] = args.min_bright_fraction
             if bright_threshold is not None:
                 hf.attrs["bright_threshold"] = bright_threshold
@@ -754,6 +767,15 @@ if __name__ == "__main__":
              'if their IoU is at least this, otherwise it becomes a new instance. Higher = fewer '
              'merges (more split / duplicate fibres at patch borders), lower = more merges '
              '(touching fibres may fuse). Default 0.1.'
+    )
+
+    parser.add_argument(
+        '--drop_patch_border',
+        type=int,
+        default=0,
+        help='Drop detections within this many px of a patch edge that lies inside the image (cut-off '
+             'fibres) before stitching, so only complete masks are merged (e.g. 2). Needs --overlap larger '
+             'than the largest fibre, else fibres in the overlap are lost. 0 = off.'
     )
 
     parser.add_argument(

@@ -105,10 +105,11 @@ class Sam2Patcher:
         - ``inst_bbox`` dict: tracks tight bounding boxes incrementally so the
           final instance-list build only scans each instance's own bbox instead
           of the full canvas (avoids O(N * H * W) ``np.where`` loop).
-        - Neighbour-only IoU: a patch grid maps (row, col) → written instance
-          IDs; each tile only considers IDs placed by its 4 direct neighbours
-          (top, left, top-left, top-right), avoiding spurious merges with
-          distant instances that happen to overlap the bbox.
+        - Neighbour-only IoU: each tile only considers IDs placed by the
+          already processed tiles that overlap it, avoiding spurious merges
+          with distant instances that happen to overlap the bbox. With an
+          overlap larger than the stride these are more than the 4 direct
+          neighbours (e.g. 512 px patches, overlap 400: up to 4 tiles back).
         """
         H, W = padded_shape_hw
         inst_map = np.zeros((H, W), dtype=np.uint32)
@@ -119,28 +120,26 @@ class Sam2Patcher:
         inst_area: Dict[int, int] = {}          # id → pixel count in inst_map
         inst_bbox: Dict[int, List[int]] = {}    # id → [gy0, gx0, gy1, gx1]
 
-        # patch grid for neighbour lookup
-        ys_sorted = sorted(set(o[0] for o in offsets))
-        xs_sorted = sorted(set(o[1] for o in offsets))
-        ys_idx = {y: i for i, y in enumerate(ys_sorted)}
-        xs_idx = {x: i for i, x in enumerate(xs_sorted)}
-        # (row, col) → set of instance IDs placed by that tile
+        # tile (y0, x0) → its extent [y0, x0, y1, x1] and the instance IDs it placed
+        tile_ext: Dict[Tuple[int, int], Tuple[int, int, int, int]] = {}
         tile_ids: Dict[Tuple[int, int], Set[int]] = {}
 
         for (tile_y0, tile_x0), detections in zip(offsets, per_tile_sam2):
             if not detections:
                 continue
 
-            ri, ci = ys_idx[tile_y0], xs_idx[tile_x0]
-            tile_key = (ri, ci)
-            tile_ids[tile_key] = set()
+            th, tw = np.asarray(detections[0]["segmentation"]).shape[:2]
+            ty1, tx1 = tile_y0 + th, tile_x0 + tw
+            tile_key = (tile_y0, tile_x0)
 
-            # IDs written by the 4 spatially adjacent tiles that were already processed
+            # IDs written by the already processed tiles that overlap this one
             neighbour_ids: Set[int] = set()
-            for dr, dc in ((-1, 0), (0, -1), (-1, -1), (-1, 1)):
-                nk = (ri + dr, ci + dc)
-                if nk in tile_ids:
+            for nk, (ny0, nx0, ny1, nx1) in tile_ext.items():
+                if ny0 < ty1 and tile_y0 < ny1 and nx0 < tx1 and tile_x0 < nx1:
                     neighbour_ids.update(tile_ids[nk])
+
+            tile_ext[tile_key] = (tile_y0, tile_x0, ty1, tx1)
+            tile_ids.setdefault(tile_key, set())
 
             for d in detections:
                 m = np.asarray(d["segmentation"], dtype=bool, order="C")
@@ -317,6 +316,33 @@ class Sam2Patcher:
                 "crop_box": crop_box,         # [x0, y0, x1, y1], global coords
             })
         return instances
+
+def drop_border_detections(detections, offset, patch_shape_hw, image_shape_hw, margin=2):
+    """
+    Drop detections that touch a patch edge lying inside the image.
+
+    A mask touching such an edge is a cut-off part of an object that continues in the neighbouring
+    patch. With an overlap larger than the largest object, every object lies completely inside at
+    least one patch, so only complete masks reach the stitching. Edges on the image border are kept
+    (objects cut by the image itself have no other patch).
+
+    *offset* is the patch's top-left (y0, x0) in the image, *margin* the distance in px from the
+    edge that counts as touching. ``bbox`` of each detection is [x, y, w, h] in patch coordinates.
+    """
+    y0, x0 = offset
+    ph, pw = patch_shape_hw
+    H, W = image_shape_hw
+    top, left = y0 > 0, x0 > 0                     # edge is inside the image
+    bottom, right = y0 + ph < H, x0 + pw < W
+    kept = []
+    for d in detections:
+        bx, by, bw, bh = d["bbox"]
+        if ((top and by < margin) or (left and bx < margin)
+                or (bottom and by + bh > ph - margin) or (right and bx + bw > pw - margin)):
+            continue
+        kept.append(d)
+    return kept
+
 
 def downscale_detection(det, shape_hw, scale):
     """
