@@ -152,7 +152,10 @@ from .center_prompts import (
     center_prompt_masks,
     mask_nms,
 )
+from .fibre_vf_mc import weibull_fit, weibull_moments, vf_weibull_expected, vf_monte_carlo, summarize_mc
 from .sve import render_disk_labels, relabel_window, inside_windows
+from .micrographs import (micrograph_index, load_micrograph, set_pixel_size, tiff_resolution_tags,
+                          write_tiff_resolution, read_tiff_resolution)
 from .plies import (fibre_fraction_map, ply_boundaries, assign_plies, ply_orientation, interface_angle,
                     pm_theta_frame, refine_interfaces, local_ply_angle, ply_thickness,
                     apply_interface_fixes)
@@ -358,4 +361,10 @@ __all__ = [
     "local_ply_angle",
     "ply_thickness",
     "apply_interface_fixes",
+    "micrograph_index",
+    "load_micrograph",
+    "set_pixel_size",
+    "tiff_resolution_tags",
+    "write_tiff_resolution",
+    "read_tiff_resolution",
 ]
