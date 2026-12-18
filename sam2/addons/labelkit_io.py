@@ -222,10 +222,25 @@ def merge_corrected_labels(label_map, corrected_json, ids_to_replace, meta):
     return reindex_labelmap(base)
 
 
+def default_labeling_path(h5_path):
+    """
+    Labkit labeling of a result h5: ``<stem>.tiff.labeling`` (image file name incl. ending + .labeling,
+    as :func:`h5_to_labkit` writes it), else the older ``<stem>.labeling``; None if neither exists. If
+    both exist and the older one is newer, it is used with a warning (edited after the export).
+    """
+    h5_path = Path(h5_path)
+    new, old = h5_path.with_suffix(".tiff.labeling"), h5_path.with_suffix(".labeling")
+    if new.exists() and old.exists() and old.stat().st_mtime > new.stat().st_mtime:
+        print(f"  warning: {old.name} is newer than {new.name}, using it")
+        return old
+    return new if new.exists() else old if old.exists() else None
+
+
 def h5_to_labkit(h5_path, out_dir=None, image_key="image", labels_key="labels", overwrite=False):
     """
     Export a segmentation result ``.h5`` (e.g. from ``scripts/analyse.py``) for review in Labkit:
-    ``<stem>.tiff`` (the image) and ``<stem>.labeling`` (every instance of the label map, same sparse
+    ``<stem>.tiff`` (the image) and ``<stem>.tiff.labeling`` (image file name + ``.labeling``, the name
+    Labkit expects next to the image; every instance of the label map, same sparse
     JSON format as :func:`export_labels_to_labelkit`, pixel coordinates).
 
     Parameters
@@ -245,7 +260,8 @@ def h5_to_labkit(h5_path, out_dir=None, image_key="image", labels_key="labels", 
     h5_path = Path(h5_path)
     out_dir = h5_path.parent if out_dir is None else Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tif, lab = out_dir / f"{h5_path.stem}.tiff", out_dir / f"{h5_path.stem}.labeling"
+    tif = out_dir / f"{h5_path.stem}.tiff"
+    lab = tif.with_name(tif.name + ".labeling")                 # <image file incl. ending>.labeling
 
     with h5py.File(h5_path, "r") as hf:
         if overwrite or not tif.exists():
@@ -261,3 +277,51 @@ def h5_to_labkit(h5_path, out_dir=None, image_key="image", labels_key="labels", 
                     "pixelSizes": [{"size": 1.0}, {"size": 1.0}]}
             export_labels_to_labelkit(label_map, range(1, int(label_map.max()) + 1), lab, meta)
     return tif, lab
+
+
+def labkit_to_h5(h5_path, labeling_path=None, labels_key="labels", force=False):
+    """
+    Merge a corrected Labkit ``.labeling`` back into a segmentation result ``.h5`` (reverse of
+    :func:`h5_to_labkit`).
+
+    ``labels`` is replaced by the corrected label map and ``instances`` rebuilt from it with the same
+    fields ``scripts/analyse.py`` writes (id, area, bbox [x, y, w, h], segmentation_crop, circularity,
+    axis_ratio and, if the h5 has a ``bright_threshold``, mean_intensity / bright_fraction). No filter
+    is applied: the corrected labels are taken as they are. The SAM 2 labels are kept once as
+    ``labels_sam`` so the correction can be compared or undone. Previews are refreshed.
+
+    Labels keep their id when their name is numeric (as exported); fibres drawn in Labkit under its
+    default names ("Label 1", ...) get new ids after the largest one.
+
+    Parameters
+    ----------
+    h5_path : str or Path
+    labeling_path : the corrected file (default: ``<h5 stem>.tiff.labeling`` next to the h5, as
+        :func:`h5_to_labkit` writes it; an older ``<h5 stem>.labeling`` is used if that is missing)
+    labels_key : dataset of the instance label map in the h5
+    force : merge even if the labeling equals the current labels
+
+    Returns
+    -------
+    str : "merged", "unchanged" or "no labeling"
+    """
+    import time
+
+    import h5py
+
+    from .h5tools import rewrite_labels
+    from .specimen_store import read_labkit_labels
+
+    h5_path = Path(h5_path)
+    labeling_path = default_labeling_path(h5_path) if labeling_path is None else Path(labeling_path)
+    if labeling_path is None or not labeling_path.exists():
+        return "no labeling"
+
+    lab = read_labkit_labels(labeling_path)
+    with h5py.File(h5_path, "r") as hf:
+        if not force and lab.shape == hf[labels_key].shape and np.array_equal(lab, hf[labels_key][()]):
+            return "unchanged"
+    rewrite_labels(h5_path, lab, labels_key, backup_key="labels_sam",
+                   attrs={"labkit_labeling": str(labeling_path.resolve()),
+                          "labkit_merged_at": time.strftime("%Y-%m-%d %H:%M:%S")})
+    return "merged"

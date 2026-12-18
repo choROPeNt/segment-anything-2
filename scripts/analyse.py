@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import gc
 import os
 import random
@@ -30,10 +31,21 @@ from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
 from sam2.addons import (Sam2Patcher,
                          generate_upscaled,
                          drop_border_detections,
+                         shape_metrics,
+                         merge_split_fibres,
                          add_previews,
                          show_anns, 
                          write_h5, 
-                         delete_h5_if_exists)
+                         delete_h5_if_exists,
+                         DEFAULT_FILTER,
+                         detect_centers,
+                         gray_image,
+                         specimen_mask,
+                         load_centers,
+                         center_prompt_masks,
+                         mask_nms)
+from sam2.sam2_image_predictor import SAM2ImagePredictor
+from scipy.spatial import cKDTree
 
 seed = 67
 random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
@@ -88,6 +100,58 @@ def amg_params(args):
     }
 
 
+def find_centers_csv(centers, file_name):
+    """--centers as a file, or a folder holding <file>_log_centers.csv / <file>_centers.csv / <file>.csv."""
+    if centers is None:
+        return None
+    if os.path.isfile(centers):
+        return centers
+    for name in (f"{file_name}_log_centers.csv", f"{file_name}_centers.csv", f"{file_name}.csv"):
+        path = os.path.join(centers, name)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def prompt_centers(args, image, file_name, mask=None):
+    """
+    Pre-evaluated fibre centres for --prompts centers: read from --centers (CSV with x, y in px), else found
+    with the LoG detector of sam2.addons.fibre_centers (needs --fibre_diameter; inside the mask in mask-aware
+    mode, else inside the detected specimen window; filter values from --center_params if given).
+    Returns ((N, 2) x, y, description of the source).
+    """
+    path = find_centers_csv(args.centers, file_name)
+    if path is not None:
+        return load_centers(path), os.path.abspath(path)
+    if args.centers is not None and not args.fibre_diameter:
+        raise FileNotFoundError(f"no centres CSV for '{file_name}' in '{args.centers}' and no --fibre_diameter "
+                                f"to detect them")
+    if not args.fibre_diameter:
+        raise ValueError("--prompts centers needs --centers (CSV / folder) or --fibre_diameter (px) for the LoG "
+                         "detector")
+    import pandas as pd
+    gray = gray_image(image)
+    d = float(args.fibre_diameter)
+    region = mask.astype(bool) if mask is not None else specimen_mask(gray, d)
+    kw, scale, nms = {}, 0.7, 0.4
+    if args.center_params:
+        prm = pd.read_csv(args.center_params, index_col=0).iloc[:, 0]
+        kw = {k: float(prm[k]) for k in DEFAULT_FILTER if k in prm}
+        scale, nms = float(prm.get("log_scale", scale)), float(prm.get("nms", nms))
+    det = detect_centers(gray, region, d, scale=scale, nms=nms, circles=args.center_circles, **kw)
+    xy = det["centers"][["x", "y"]].to_numpy(float)
+    return xy[np.isfinite(xy).all(1)], f"LoG (d = {d:g} px" + (", circle fit)" if args.center_circles else ")")
+
+
+def fibre_diameter_from_centers(xy):
+    """Fibre diameter estimate (px) from the centres alone: median nearest-neighbour distance (packed fibres
+    touch, so it is close to d; slightly above it in loose regions)."""
+    if len(xy) < 2:
+        raise ValueError("need --fibre_diameter: fewer than 2 centres")
+    dist, _ = cKDTree(xy).query(xy, k=2)
+    return float(np.median(dist[:, 1]))
+
+
 def output_tag(args):
     """
     Suffix of the output names: --tag if given, else none for the base model and the checkpoint
@@ -99,36 +163,6 @@ def output_tag(args):
     if os.path.normpath(args.checkpoint) == os.path.normpath(BASE_CHECKPOINT):
         return ""
     return os.path.splitext(os.path.basename(args.checkpoint))[0]
-
-
-def shape_metrics(seg):
-    """
-    Roundness of one binary instance mask.
-
-    Returns:
-        circularity: 4*pi*A / P^2 (1 = disk, lower for ragged / concave / fragmented shapes). P is the
-                     summed outer contour length of all components, so split instances score low. Clipped
-                     to 1 (pixel contours slightly underestimate P of small disks).
-        axis_ratio:  minor / major axis of the moment-equivalent ellipse (1 = round, -> 0 = elongated).
-    """
-    import cv2
-
-    seg = np.asarray(seg, dtype=bool)
-    area = int(seg.sum())
-    if area < 3:
-        return 0.0, 0.0
-
-    padded = np.pad(seg, 1).astype(np.uint8)          # contours touching the crop edge stay closed
-    contours, _ = cv2.findContours(padded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    perimeter = sum(cv2.arcLength(c, closed=True) for c in contours)
-    circularity = min(1.0, 4.0 * np.pi * area / perimeter**2) if perimeter > 0 else 0.0
-
-    ys, xs = np.nonzero(seg)
-    cov = np.cov(np.stack([xs, ys]).astype(np.float64))
-    ev = np.linalg.eigvalsh(cov)                      # ascending
-    axis_ratio = float(np.sqrt(max(ev[0], 0.0) / ev[1])) if ev[1] > 0 else 0.0
-
-    return float(circularity), axis_ratio
 
 
 def filter_round_instances(label_map, instances, min_circularity=0.0, min_axis_ratio=0.0):
@@ -594,21 +628,51 @@ def main(args,
         delete_h5_if_exists(h5_path)
         all_detections = []
 
-        mask_generator = make_mask_generator(sam2, **amg_params(args))
+        if args.prompts == "centers":
+            centers_xy, centers_src = prompt_centers(args, image, file_name,
+                                                     mask=mask if args.mask_aware else None)
+            np.savetxt(os.path.join(output_path, f"{file_name}{suffix}.prompt_centers.csv"), centers_xy,
+                       delimiter=",", header="x,y", comments="", fmt="%.3f")
+            print(f"Prompts: {len(centers_xy)} pre-evaluated fibre centres from {centers_src} "
+                  f"(one point each instead of the {args.points_per_side}x{args.points_per_side} grid)")
+            d_prompt = float(args.fibre_diameter) if args.fibre_diameter else fibre_diameter_from_centers(centers_xy)
+            print(f"  negatives: neighbour centres within {args.neg_radius:g} x d = {args.neg_radius * d_prompt:.1f} px"
+                  f" (d = {d_prompt:.1f} px{'' if args.fibre_diameter else ', median neighbour distance'})")
+            predictor = SAM2ImagePredictor(sam2)
+        else:
+            mask_generator = make_mask_generator(sam2, **amg_params(args))
         if args.upscale_to:
             print(f"Patches are upscaled to {args.upscale_to} px for SAM 2 and the masks scaled back")
 
         n_border_dropped = 0
+        n_prompts = 0
         for patch_idx, p in enumerate(tqdm(patches, total=len(patches), desc="Mask generation", unit="patch")):
 
-            if device.type == "cuda":
+            if args.prompts == "centers":
+                y0, x0 = offsets[patch_idx]
+                h, w = p.shape[:2]
+                local = centers_xy - [x0, y0]
+                inside = (local[:, 0] >= -0.5) & (local[:, 0] < w - 0.5) & (local[:, 1] >= -0.5) & (local[:, 1] < h - 0.5)
+                pad = (args.neg_radius + 0.5) * d_prompt
+                near = (local[:, 0] >= -pad) & (local[:, 0] < w + pad) & (local[:, 1] >= -pad) & (local[:, 1] < h + pad)
+                n_prompts += int(inside.sum())
+                with torch.inference_mode(), (torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+                                              if device.type == "cuda" else contextlib.nullcontext()):
+                    detections = center_prompt_masks(
+                        predictor, p, local[inside], d_prompt, neighbours_xy=local[near],
+                        neg_radius=args.neg_radius, upscale_to=args.upscale_to,
+                        pred_iou_thresh=args.pred_iou_thresh, stability_score_thresh=args.stability_score_thresh,
+                        min_mask_region_area=args.min_mask_region_area)
+                detections = mask_nms(detections, args.prompt_nms)
+            elif device.type == "cuda":
                 with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                     detections = generate_upscaled(mask_generator, p, args.upscale_to)
             else:
                 with torch.inference_mode():
                     detections = generate_upscaled(mask_generator, p, args.upscale_to)
 
-            mask_generator.predictor.reset_predictor()
+            if args.prompts == "grid":
+                mask_generator.predictor.reset_predictor()
 
 
             filtered = [
@@ -634,6 +698,8 @@ def main(args,
                 torch.mps.empty_cache()
 
     
+        if args.prompts == "centers":
+            print(f"Prompted {n_prompts} points in {len(patches)} patches (centres in overlaps count per patch)")
         if args.drop_patch_border:
             print(f"Patch-border filter (margin {args.drop_patch_border} px): dropped {n_border_dropped} "
                   f"cut-off detections")
@@ -650,6 +716,14 @@ def main(args,
             label_map, instances = filter_instances_in_mask(
                 label_map, instances, mask, min_inside=args.mask_min_inside,
             )
+
+        if args.merge_split:
+            # before the brightness / roundness filters: the parts of a fibre split by a scratch are not
+            # round on their own and would be dropped
+            from sam2.addons.h5tools import instances_from_labels
+            label_map, merges = merge_split_fibres(label_map, gap=args.merge_split_gap)
+            instances = instances_from_labels(label_map)
+            print(f"Split-fibre merge: joined {len(merges)} fibres split into parts")
 
         bright_threshold = args.bright_threshold
         if args.min_bright_fraction > 0:
@@ -694,10 +768,16 @@ def main(args,
             hf.attrs["sam2_tag"] = tag
             for k, v in amg_params(args).items():
                 hf.attrs[f"amg_{k}"] = v
+            hf.attrs["prompts"] = args.prompts
+            if args.prompts == "centers":
+                hf.attrs["amg_points_per_side"] = 0          # not used: one point per fibre centre
+                hf.attrs["prompt_centers_source"] = centers_src
+                hf.attrs["prompt_centers_n"] = len(centers_xy)
             hf.attrs["min_circularity"] = args.min_circularity
             hf.attrs["min_axis_ratio"] = args.min_axis_ratio
             hf.attrs["merge_iou"] = args.merge_iou
             hf.attrs["drop_patch_border"] = args.drop_patch_border
+            hf.attrs["merge_split"] = args.merge_split
             hf.attrs["min_bright_fraction"] = args.min_bright_fraction
             if bright_threshold is not None:
                 hf.attrs["bright_threshold"] = bright_threshold
@@ -779,6 +859,20 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
+        '--merge_split',
+        action='store_true',
+        help='Join fibres split into 2-3 parts (e.g. along a scratch) after stitching, before the filters: '
+             'touching parts whose union is convex and round (sam2.addons.merge_split_fibres).'
+    )
+
+    parser.add_argument(
+        '--merge_split_gap',
+        type=int,
+        default=2,
+        help='--merge_split: background px allowed between the parts (width of the scratch line).'
+    )
+
+    parser.add_argument(
         '--overlap',
         type=int,
         default=64,
@@ -803,18 +897,76 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
+        '--prompts',
+        choices=["grid", "centers"],
+        default="grid",
+        help='Point prompts of the mask generator: "grid" = regular --points_per_side grid per patch (default); '
+             '"centers" = one point per pre-evaluated fibre centre inside the patch (from --centers, or found '
+             'with the LoG detector, which needs --fibre_diameter). All AMG filters and the stitching stay.'
+    )
+
+    parser.add_argument(
+        '--centers',
+        type=str,
+        default=None,
+        help='--prompts centers: CSV with columns x, y (px), or a folder with <file>_log_centers.csv '
+             '(scripts/log_centers_dataset.py), <file>_centers.csv or <file>.csv. Missing: LoG detection.'
+    )
+
+    parser.add_argument(
+        '--neg_radius',
+        type=float,
+        default=1.6,
+        help='--prompts centers: neighbour centres within neg_radius x fibre diameter become negative points '
+             '(keeps masks off touching fibres; 0 = positive point only).'
+    )
+
+    parser.add_argument(
+        '--prompt_nms',
+        type=float,
+        default=0.5,
+        help='--prompts centers: mask IoU above which the lower-scored of two masks in a patch is dropped.'
+    )
+
+    parser.add_argument(
+        '--fibre_diameter',
+        type=float,
+        default=None,
+        help='--prompts centers: fibre diameter in px of the (not upscaled) image, for the LoG detector when no '
+             'CSV is given and for the negative-point radius (default there: median nearest-neighbour distance '
+             'of the centres). E.g. 23 for the 20x CF/PA6 micrographs.'
+    )
+
+    parser.add_argument(
+        '--center_params',
+        type=str,
+        default=None,
+        help='--prompts centers, LoG detection: CSV of tuned filter values (index = name, e.g. '
+             'results/dataset_veit/fibre_centers/Tape_1_params.csv); defaults of sam2.addons.fibre_centers '
+             'otherwise.'
+    )
+
+    parser.add_argument(
+        '--center_circles',
+        action='store_true',
+        help='--prompts centers, LoG detection: refine the centres with the circle fit before prompting.'
+    )
+
+    parser.add_argument(
         '--pred_iou_thresh',
         type=float,
-        default=0.88,
-        help='AMG: drop masks with predicted IoU below this (default tuned for the fine-tuned checkpoint; '
-             'use ~0.1 for the base model, whose IoU head is not calibrated for fibres).'
+        default=None,
+        help='Drop masks with predicted IoU below this. Default 0.88 for --prompts grid (tuned for the fine-tuned '
+             'checkpoint; use ~0.1 for the base model, whose IoU head is not calibrated for fibres), 0.7 for '
+             '--prompts centers (one prompt per fibre, no second chance from neighbouring grid points).'
     )
 
     parser.add_argument(
         '--stability_score_thresh',
         type=float,
-        default=0.8,
-        help='AMG: drop masks whose stability score (IoU under logit-threshold shifts) is below this.'
+        default=None,
+        help='Drop masks whose stability score (IoU under logit-threshold shifts) is below this. Default 0.8 '
+             'for --prompts grid, 0.7 for --prompts centers.'
     )
 
     parser.add_argument(
@@ -970,6 +1122,13 @@ if __name__ == "__main__":
             parser.error(f"mask file '{args.mask}' not found.")
         args.mask_aware = True
 
+    if args.prompts == "centers" and args.centers is None and not args.fibre_diameter:
+        parser.error("--prompts centers needs --centers (CSV / folder) or --fibre_diameter (LoG detection)")
+    defaults = {"grid": (0.88, 0.8), "centers": (0.7, 0.7)}[args.prompts]
+    if args.pred_iou_thresh is None:
+        args.pred_iou_thresh = defaults[0]
+    if args.stability_score_thresh is None:
+        args.stability_score_thresh = defaults[1]
 
     # If output not given → create results folder in input path
     if args.output is None:

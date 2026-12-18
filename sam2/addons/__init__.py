@@ -1,4 +1,7 @@
-from .vizualization import show_anns, overlay_from_instances
+from .vizualization import show_anns, overlay_from_instances, save_finish_figure, joined_ids
+from .prompt_fill import fibre_stats, local_threshold_map, residual_regions, prompt_instances, prompt_fill, fibre_shape_limits, sam_join
+from .fibre_merge import contact_lengths, merge_split_fibres
+from .edge_fill import edge_patch_centers, edge_candidates, filter_edge_candidates, merge_edge_candidates
 from .patcher import Sam2Patcher, generate_upscaled, downscale_detection, drop_border_detections
 from .h5tools import write_h5, read_h5, delete_h5_if_exists, specimen_to_h5, read_instance_centroids, add_previews
 from .descriptors import (
@@ -16,6 +19,8 @@ from .labelkit_io import (
     export_labels_to_labelkit,
     merge_corrected_labels,
     h5_to_labkit,
+    labkit_to_h5,
+    default_labeling_path,
 )
 from .sam2_dataset import (
     load_specimen_h5,
@@ -116,6 +121,41 @@ from .fiber_benchmark import (
     first_neighbour_distance,
     summary_metrics,
 )
+from .fibre_centers import (
+    DEFAULT_FILTER,
+    normalize_local,
+    log_sigma,
+    log_response,
+    nms_peaks,
+    candidate_features,
+    intensity_levels,
+    filter_centers,
+    detect_centers,
+    refine_centers,
+    fill_missing,
+    fit_circles,
+    fit_ellipses,
+    shape_tensor,
+    mean_inclination,
+    synthetic_fibre_image,
+    match_centers,
+    tune_detector,
+    in_box,
+    render_center_disks,
+    local_vf_map,
+    vf_cells,
+    gray_image,
+    specimen_mask,
+    load_centers,
+)
+from .center_prompts import (
+    center_prompt_masks,
+    mask_nms,
+)
+from .sve import render_disk_labels, relabel_window, inside_windows
+from .plies import (fibre_fraction_map, ply_boundaries, assign_plies, ply_orientation, interface_angle,
+                    pm_theta_frame, refine_interfaces, local_ply_angle, ply_thickness,
+                    apply_interface_fixes)
 from .labelmap_tools import (
     iter_sam_masks,
     get_segmentation,
@@ -123,9 +163,27 @@ from .labelmap_tools import (
     reindex_labelmap,
     remove_labels,
     split_label,
+    shape_metrics,
+    separate_label_pieces,
 )
 
 __all__ = [
+    # prompt fill
+    "fibre_stats",
+    "residual_regions",
+    "local_threshold_map",
+    "prompt_instances",
+    "fibre_shape_limits",
+    "sam_join",
+    "prompt_fill",
+    # split-fibre merge
+    "contact_lengths",
+    "merge_split_fibres",
+    # edge pass
+    "edge_patch_centers",
+    "edge_candidates",
+    "filter_edge_candidates",
+    "merge_edge_candidates",
     "Sam2Patcher",
     "generate_upscaled",
     "downscale_detection",
@@ -133,6 +191,8 @@ __all__ = [
     # visualisation
     "show_anns",
     "overlay_from_instances",
+    "save_finish_figure",
+    "joined_ids",
     # h5 I/O
     "write_h5",
     "read_h5",
@@ -154,6 +214,8 @@ __all__ = [
     "read_labelkit_json",
     "export_labels_to_labelkit",
     "h5_to_labkit",
+    "labkit_to_h5",
+    "default_labeling_path",
     "merge_corrected_labels",
     # fibre-detection benchmark (Yuksel et al. 2026)
     "mask_ellipse",
@@ -172,6 +234,8 @@ __all__ = [
     "get_segmentation",
     "apply_mask_to_labelmap",
     "reindex_labelmap",
+    "shape_metrics",
+    "separate_label_pieces",
     "remove_labels",
     "split_label",
     # SAM 2 training dataset
@@ -253,4 +317,45 @@ __all__ = [
     "tost_welch",
     "classifier_test",
     "group_table",
+    # LoG fibre centres, local Vf
+    "DEFAULT_FILTER",
+    "normalize_local",
+    "log_sigma",
+    "log_response",
+    "nms_peaks",
+    "candidate_features",
+    "intensity_levels",
+    "filter_centers",
+    "detect_centers",
+    "refine_centers",
+    "fill_missing",
+    "fit_circles",
+    "synthetic_fibre_image",
+    "match_centers",
+    "tune_detector",
+    "in_box",
+    "render_center_disks",
+    "local_vf_map",
+    "vf_cells",
+    "gray_image",
+    "specimen_mask",
+    "load_centers",
+    "center_prompt_masks",
+    "mask_nms",
+    "render_disk_labels",
+    "relabel_window",
+    "inside_windows",
+    "fit_ellipses",
+    "shape_tensor",
+    "mean_inclination",
+    "fibre_fraction_map",
+    "ply_boundaries",
+    "assign_plies",
+    "ply_orientation",
+    "interface_angle",
+    "pm_theta_frame",
+    "refine_interfaces",
+    "local_ply_angle",
+    "ply_thickness",
+    "apply_interface_fixes",
 ]

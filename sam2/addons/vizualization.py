@@ -233,3 +233,40 @@ def show_anns(anns, borders=True, canvas_shape=None,alpha=0.5,cmap_key="plasma")
 
     ax.imshow(img)
     return (img)
+
+def joined_ids(before, after, min_px=50):
+    """Ids of *after* built from two or more fibres of *before* (>= *min_px* px each)."""
+    m = (after > 0) & (before > 0)
+    if not m.any():
+        return []
+    pairs, cnt = np.unique(np.stack([after[m], before[m]]), axis=1, return_counts=True)
+    a = pairs[0][cnt >= min_px]
+    ids, n = np.unique(a, return_counts=True)
+    return ids[n >= 2].tolist()
+
+
+def save_finish_figure(path, image, before, after, joined=None, factor=4):
+    """
+    Overview of a finishing step (``<stem>.finish.png``), downscaled by *factor*: fibres unchanged blue,
+    new fibres (ids not in *before*) red, pixels added to an existing fibre (extended / scratch gap
+    filled) orange, fibres joined from several pieces magenta outline (default: found from the labels,
+    :func:`joined_ids`).
+    """
+    img = image if image.ndim == 3 else np.stack([image] * 3, -1)
+    small = cv2.resize(cv2.cvtColor(img, cv2.COLOR_RGB2BGR), None, fx=1 / factor, fy=1 / factor,
+                       interpolation=cv2.INTER_AREA)
+    sh = small.shape[:2]
+    b = before[::factor, ::factor][:sh[0], :sh[1]]
+    a = after[::factor, ::factor][:sh[0], :sh[1]]
+    new = (a > 0) & ~np.isin(a, np.unique(before))
+    ext = (a > 0) & (b == 0) & ~new
+    keep = (a > 0) & ~new & ~ext
+    for m, col, w in ((keep, (255, 160, 0), 0.4), (new, (0, 0, 255), 0.6), (ext, (0, 165, 255), 0.7)):
+        small[m] = ((1 - w) * small[m] + w * np.array(col)).astype(np.uint8)
+    if joined is None:
+        joined = joined_ids(before, after)
+    if len(joined):
+        jm = np.isin(a, joined).astype(np.uint8)
+        e = cv2.morphologyEx(jm, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0
+        small[e] = (255, 0, 255)
+    cv2.imwrite(str(path), small)

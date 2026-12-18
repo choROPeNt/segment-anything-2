@@ -161,3 +161,70 @@ def split_label(label_map, label_id):
         view[components == comp_id] = next_id + comp_id - 1
 
     return reindex_labelmap(out) + (n_parts,)
+
+
+def shape_metrics(seg):
+    """
+    Roundness of one binary instance mask.
+
+    Returns:
+        circularity: 4*pi*A / P^2 (1 = disk, lower for ragged / concave / fragmented shapes). P is the
+                     summed outer contour length of all components, so split instances score low. Clipped
+                     to 1 (pixel contours slightly underestimate P of small disks).
+        axis_ratio:  minor / major axis of the moment-equivalent ellipse (1 = round, -> 0 = elongated).
+    """
+    import cv2
+
+    seg = np.asarray(seg, dtype=bool)
+    area = int(seg.sum())
+    if area < 3:
+        return 0.0, 0.0
+
+    padded = np.pad(seg, 1).astype(np.uint8)          # contours touching the crop edge stay closed
+    contours, _ = cv2.findContours(padded, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    perimeter = sum(cv2.arcLength(c, closed=True) for c in contours)
+    circularity = min(1.0, 4.0 * np.pi * area / perimeter**2) if perimeter > 0 else 0.0
+
+    ys, xs = np.nonzero(seg)
+    cov = np.cov(np.stack([xs, ys]).astype(np.float64))
+    ev = np.linalg.eigvalsh(cov)                      # ascending
+    axis_ratio = float(np.sqrt(max(ev[0], 0.0) / ev[1])) if ev[1] > 0 else 0.0
+
+    return float(circularity), axis_ratio
+
+
+def separate_label_pieces(label_map, min_piece=0.02, min_px=50):
+    """
+    Clean ids that consist of several detached pieces (e.g. paint specks left in Labkit, or two fibres
+    given the same id): per id the largest 4-connected piece keeps the id, every other piece of at least
+    ``max(min_px, min_piece * largest)`` px gets a new id, smaller pieces are set to 0.
+
+    Returns ``(label_map, info)`` with ``info = {"dropped_px", "dropped_pieces", "new_ids"}``.
+    """
+    out = np.array(label_map, copy=True)
+    nxt = int(out.max()) + 1
+    info = {"dropped_px": 0, "dropped_pieces": 0, "new_ids": 0}
+    for i, sl in enumerate(find_objects(label_map), 1):
+        if sl is None:
+            continue
+        cc, n = sk_label(label_map[sl] == i, connectivity=1, return_num=True)
+        if n < 2:
+            continue
+        sizes = np.bincount(cc.ravel())[1:]
+        big = int(np.argmax(sizes)) + 1
+        keep = max(min_px, min_piece * sizes.max())
+        sub = out[sl]
+        for p, s in enumerate(sizes, 1):
+            if p == big:
+                continue
+            if s >= keep:
+                sub[cc == p] = nxt
+                nxt += 1
+                info["new_ids"] += 1
+            else:
+                sub[cc == p] = 0
+                info["dropped_px"] += int(s)
+                info["dropped_pieces"] += 1
+    if nxt > np.iinfo(out.dtype).max:
+        raise OverflowError("label dtype too small for the new ids")
+    return out, info

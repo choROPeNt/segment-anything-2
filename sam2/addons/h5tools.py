@@ -329,3 +329,64 @@ def read_instance_centroids(h5_path):
         unit = hf.attrs.get("pixel_size_unit", "px") if px is not None else "px"
     return {"centroids": cent, "areas": areas, "keys": keys, "mask": mask, "image_shape": shape,
             "pixel_size": None if px is None else float(px), "pixel_unit": str(unit)}
+
+
+def instances_from_labels(label_map, image=None, bright_threshold=None):
+    """
+    Instance records of a label map with the fields ``scripts/analyse.py`` writes: id, area,
+    bbox [x, y, w, h], segmentation_crop, circularity, axis_ratio and, if *image* and
+    *bright_threshold* are given, mean_intensity / bright_fraction.
+    """
+    from scipy.ndimage import find_objects
+
+    from .labelmap_tools import shape_metrics
+
+    gray = None
+    if image is not None and bright_threshold is not None:
+        gray = (image.mean(axis=-1) if image.ndim == 3 else image).astype(np.float32)
+    instances = []
+    for lid, sl in enumerate(find_objects(label_map), start=1):
+        if sl is None:
+            continue
+        seg = label_map[sl] == lid
+        y, x = sl[0].start, sl[1].start
+        h, w = seg.shape
+        circ, ar = shape_metrics(seg)
+        inst = {"id": lid, "area": int(seg.sum()), "bbox": np.array([x, y, w, h]),
+                "segmentation_crop": seg, "circularity": circ, "axis_ratio": ar}
+        if gray is not None:
+            vals = gray[sl][seg]
+            inst["mean_intensity"] = float(vals.mean())
+            inst["bright_fraction"] = float((vals > bright_threshold).mean())
+        instances.append(inst)
+    return instances
+
+
+def rewrite_labels(h5_path, label_map, labels_key="labels", backup_key=None, attrs=None):
+    """
+    Replace the label map of a result ``.h5`` and rebuild ``instances`` and the label preview.
+
+    *backup_key*: copy the current labels there first, once (an existing backup is kept).
+    *attrs*: file attributes to set (e.g. provenance of the change).
+    """
+    with h5py.File(h5_path, "a") as hf:
+        old = hf[labels_key]
+        if label_map.shape != old.shape:
+            raise ValueError(f"{h5_path}: new labels {label_map.shape} do not match {labels_key} {old.shape}")
+        label_map = label_map.astype(old.dtype)
+        image = hf["image"][()]
+        instances = instances_from_labels(label_map, image, hf.attrs.get("bright_threshold"))
+        if backup_key and backup_key not in hf:
+            hf.copy(labels_key, backup_key)
+        del hf[labels_key]
+        hf.create_dataset(labels_key, data=label_map, compression="gzip", compression_opts=4)
+        if "instances" in hf:
+            del hf["instances"]
+        _write_h5_item(hf, "instances", instances)
+        for k, v in (attrs or {}).items():
+            hf.attrs[k] = v
+        prev = f"{labels_key}_preview"
+        factor = int(hf[prev].attrs.get("preview_factor", 2)) if prev in hf else None
+    if factor:
+        add_previews(h5_path, factor=factor, keys=(labels_key,))
+    return len(instances)

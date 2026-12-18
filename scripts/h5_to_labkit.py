@@ -1,10 +1,11 @@
 """
-Export segmentation result .h5 files for review in Labkit: <stem>.tiff (image) + <stem>.labeling (instances).
+Export segmentation result .h5 files for review in Labkit: <stem>.tiff (image) + <stem>.tiff.labeling (instances;
+image file name incl. ending + .labeling, the name Labkit expects).
 
     python scripts/h5_to_labkit.py results/Promotion_                 # every *.h5 below the folder
     python scripts/h5_to_labkit.py results/Promotion_/200/batch_02/01.checkpoint_060.h5
 
-Existing .tiff / .labeling files are skipped unless --overwrite is given.
+Existing .tiff / .tiff.labeling files are skipped unless --overwrite is given.
 """
 
 import argparse
