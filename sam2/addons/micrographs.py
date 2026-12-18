@@ -80,7 +80,8 @@ def load_micrograph(root, which, crop=True, labels=True, fibres=True):
 def tiff_resolution_tags(um_per_px):
     """tifffile imwrite kwargs for a pixel size: standard TIFF tags, pixels per centimetre."""
     ppcm = Fraction(1e4 / um_per_px).limit_denominator(1000)
-    return {"resolution": (ppcm, ppcm), "resolutionunit": "CENTIMETER"}
+    r = (ppcm.numerator, ppcm.denominator)
+    return {"resolution": (r, r), "resolutionunit": "CENTIMETER"}
 
 
 def write_tiff_resolution(path, um_per_px):

@@ -229,7 +229,8 @@ def process(bmp, set_in, set_out, args, data_idx):
                 "native_image": f"{stem}.native.tif", "native_crop": native["crop"],
                 "native_um_per_px": native["um_per_px"]},
             "source": {"bmp": str(bmp.relative_to(args.originals.parent)), "bmp_sha256": sha256(bmp),
-                       "crop_tiff": str(crop_p), "labels": src, "h5": str(h5) if h5.exists() else None},
+                       "crop_tiff": str(crop_p).removeprefix("../"), "labels": src,
+                       "h5": str(h5).removeprefix("../") if h5.exists() else None},
             "labels": {"file": f"seg/{stem}.labels.tif", "dtype": "uint16", "background": 0,
                        "content": "final instance segmentation after Labkit corrections, finish pass and cleaning"},
             "provenance": h5_provenance(h5), "statistics": stats, "notes": notes}
@@ -315,9 +316,9 @@ def main():
     print(f"written to {args.out}")
 
 
-README = """# PX35 micrographs: RTM glass-fibre laminates, 40 / 50 / 60 % fibre volume fraction
+README = """# PX35 micrographs: RTM carbon-fibre laminates, 40 / 50 / 60 % fibre volume fraction
 
-One folder per micrograph:
+One folder per micrograph, with the final segmentation only (Labkit-corrected, finished, cleaned):
 
     <set>/<position>/<position>_panorama.tif
     <set>/<position>/<micrograph>/<micrograph>.tif             original image (lossless, = the source .bmp)
